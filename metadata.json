@@ -1,0 +1,6 @@
+{
+  "name": "Bucket Storage",
+  "description": "Sistem penyimpanan dokumen cloud institusi pendidikan terintegrasi Supabase Storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
