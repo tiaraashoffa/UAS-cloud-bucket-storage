@@ -16,12 +16,15 @@ import { Sidebar } from './components/Sidebar';
 import { ToastContainer } from './components/ToastContainer';
 import { ALLOWED_ACCEPT_ATTR } from './lib/formatters';
 import {
+  addLocallyRemovedBucket,
+  clearAllLocallyRemovedBuckets,
   createFolderPlaceholder,
   createPublicBucket,
   deleteStorageFile,
   deleteStorageFolder,
   downloadStorageFile,
   emptyAndDeleteBucket,
+  getLocallyRemovedBuckets,
   initializeDefaultBuckets,
   listBucketsWithStats,
   listFolderContents,
@@ -65,6 +68,7 @@ export default function App() {
   const [showCreateBucketModal, setShowCreateBucketModal] = useState(false);
   const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
   const [showDeleteBucketModal, setShowDeleteBucketModal] = useState(false);
+  const [deleteBucketPermissionDetail, setDeleteBucketPermissionDetail] = useState<string | null>(null);
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [deleteItemTarget, setDeleteItemTarget] = useState<StorageFile | StorageFolder | null>(null);
   const [previewFile, setPreviewFile] = useState<StorageFile | null>(null);
@@ -321,22 +325,73 @@ export default function App() {
   };
 
   const handleDeleteBucket = async () => {
-    if (!activeBucket) return;
+    if (!activeBucket || mutatingModal) return;
     const targetBucket = activeBucket;
     setMutatingModal(true);
     try {
-      await emptyAndDeleteBucket(targetBucket);
-      setShowDeleteBucketModal(false);
-      setCurrentPath('');
-      setSearchQuery('');
-      await fetchBuckets(null);
-      pushToast('success', 'Bucket dihapus', `Bucket "${targetBucket}" telah dikosongkan dan dihapus.`);
+      const result = await emptyAndDeleteBucket(targetBucket);
+
+      if (result.status === 'deleted_remote') {
+        setShowDeleteBucketModal(false);
+        setDeleteBucketPermissionDetail(null);
+        setCurrentPath('');
+        setSearchQuery('');
+        await fetchBuckets(null);
+        pushToast(
+          'success',
+          'Bucket dihapus',
+          `Bucket "${targetBucket}" (${result.removedFilesCount} item) telah dikosongkan dan dihapus.`,
+        );
+        return;
+      }
+
+      // Pembatasan role/permission Supabase saat deleteBucket via publishable key
+      setDeleteBucketPermissionDetail(result.errorDetail ?? 'Access denied: Invalid role');
+      pushToast(
+        'info',
+        'Penghapusan bucket dibatasi oleh Supabase',
+        'Penghapusan bucket langsung via publishable key dibatasi oleh Supabase. Anda dapat menghapusnya dari tampilan lokal.',
+      );
+
+      // Segarkan isi & ringkasan kapasitas bila file di dalam bucket berhasil dikosongkan
+      await Promise.all([
+        fetchDirectoryOrSearch(targetBucket, currentPath, searchQuery),
+        fetchBuckets(targetBucket),
+      ]);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal menghapus bucket.';
       pushToast('error', 'Gagal menghapus bucket', message);
     } finally {
       setMutatingModal(false);
     }
+  };
+
+  const handleConfirmLocalRemoveBucket = () => {
+    if (!activeBucket) return;
+    const targetBucket = activeBucket;
+    addLocallyRemovedBucket(targetBucket);
+
+    const remainingBuckets = buckets.filter((b) => b.name !== targetBucket);
+    setBuckets(remainingBuckets);
+    setActiveBucket(remainingBuckets.length > 0 ? remainingBuckets[0].name : null);
+    setCurrentPath('');
+    setSearchQuery('');
+    setFolders([]);
+    setFiles([]);
+    setShowDeleteBucketModal(false);
+    setDeleteBucketPermissionDetail(null);
+
+    pushToast(
+      'success',
+      'Bucket dihapus dari tampilan lokal',
+      `Bucket "${targetBucket}" dihapus dari daftar lokal dan kapasitas sidebar telah diperbarui.`,
+    );
+  };
+
+  const handleRestoreLocalBuckets = () => {
+    clearAllLocallyRemovedBuckets();
+    pushToast('info', 'Bucket lokal dipulihkan', 'Memuat ulang daftar bucket dari Supabase Storage.');
+    void fetchBuckets(activeBucket);
   };
 
   const handleConfirmDeleteItem = async () => {
@@ -431,7 +486,10 @@ export default function App() {
           onSearchChange={setSearchQuery}
           onOpenNewFolder={() => setShowCreateFolderModal(true)}
           onTriggerUploadPicker={() => fileInputRef.current?.click()}
-          onOpenDeleteBucket={() => setShowDeleteBucketModal(true)}
+          onOpenDeleteBucket={() => {
+            setDeleteBucketPermissionDetail(null);
+            setShowDeleteBucketModal(true);
+          }}
           onRefresh={handleRefresh}
         />
 
@@ -545,8 +603,13 @@ export default function App() {
           bucketName={activeBucket}
           fileCount={activeBucketInfo?.fileCount ?? 0}
           submitting={mutatingModal}
-          onClose={() => setShowDeleteBucketModal(false)}
+          permissionBlockedDetail={deleteBucketPermissionDetail}
+          onClose={() => {
+            setShowDeleteBucketModal(false);
+            setDeleteBucketPermissionDetail(null);
+          }}
           onConfirm={handleDeleteBucket}
+          onConfirmLocalRemove={handleConfirmLocalRemoveBucket}
         />
       )}
 
@@ -562,9 +625,11 @@ export default function App() {
       {showConfigModal && (
         <SupabaseConfigModal
           currentConfig={supabaseConfig}
+          locallyRemovedCount={getLocallyRemovedBuckets().length}
           onClose={() => setShowConfigModal(false)}
           onSave={handleSaveSupabaseConfig}
           onReset={handleResetSupabaseConfig}
+          onRestoreLocalBuckets={handleRestoreLocalBuckets}
         />
       )}
 

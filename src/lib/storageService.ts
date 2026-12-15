@@ -128,7 +128,8 @@ export async function listBucketsWithStats(): Promise<BucketInfo[]> {
     throw new Error(`Gagal memuat daftar bucket: ${error.message}`);
   }
 
-  const list = buckets ?? [];
+  const removedSet = new Set(getLocallyRemovedBuckets());
+  const list = (buckets ?? []).filter((bucket) => !removedSet.has(bucket.name));
 
   const enriched = await Promise.all(
     list.map(async (bucket) => {
@@ -170,6 +171,7 @@ export async function createPublicBucket(bucketName: string): Promise<void> {
   if (error) {
     throw new Error(`Gagal membuat bucket "${bucketName}": ${error.message}`);
   }
+  restoreLocallyRemovedBucket(bucketName);
 }
 
 export interface InitDefaultBucketsResult {
@@ -192,6 +194,7 @@ export async function initializeDefaultBuckets(): Promise<InitDefaultBucketsResu
 
   for (const name of DEFAULT_BUCKETS) {
     if (existingSet.has(name)) {
+      restoreLocallyRemovedBucket(name);
       existing.push(name);
       continue;
     }
@@ -199,11 +202,13 @@ export async function initializeDefaultBuckets(): Promise<InitDefaultBucketsResu
     const { error } = await client.storage.createBucket(name, { public: true });
     if (error) {
       if (error.message.toLowerCase().includes('already exists')) {
+        restoreLocallyRemovedBucket(name);
         existing.push(name);
       } else {
         errors.push({ name, message: error.message });
       }
     } else {
+      restoreLocallyRemovedBucket(name);
       created.push(name);
     }
   }
@@ -372,30 +377,186 @@ export async function deleteStorageFolder(bucketName: string, folderPath: string
   return paths.length;
 }
 
-export async function emptyAndDeleteBucket(bucketName: string): Promise<void> {
+const LOCALLY_REMOVED_BUCKETS_KEY = 'bucket_storage_locally_removed_buckets';
+
+export function getLocallyRemovedBuckets(): string[] {
+  try {
+    const raw = localStorage.getItem(LOCALLY_REMOVED_BUCKETS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addLocallyRemovedBucket(bucketName: string): void {
+  try {
+    const existing = new Set(getLocallyRemovedBuckets());
+    existing.add(bucketName);
+    localStorage.setItem(LOCALLY_REMOVED_BUCKETS_KEY, JSON.stringify([...existing]));
+  } catch {
+    // Ignore storage quota / restricted environment errors
+  }
+}
+
+export function restoreLocallyRemovedBucket(bucketName: string): void {
+  try {
+    const filtered = getLocallyRemovedBuckets().filter((name) => name !== bucketName);
+    localStorage.setItem(LOCALLY_REMOVED_BUCKETS_KEY, JSON.stringify(filtered));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function clearAllLocallyRemovedBuckets(): void {
+  try {
+    localStorage.removeItem(LOCALLY_REMOVED_BUCKETS_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isSupabaseRolePermissionError(errorLike: unknown): boolean {
+  if (!errorLike) return false;
+  const errObj = errorLike as { message?: string; statusCode?: string | number; status?: number };
+  const message = (
+    typeof errorLike === 'string'
+      ? errorLike
+      : errObj.message ?? String(errorLike)
+  ).toLowerCase();
+  const status = String(errObj.statusCode ?? errObj.status ?? '');
+
+  if (status === '401' || status === '403') {
+    return true;
+  }
+
+  return (
+    message.includes('invalid role') ||
+    message.includes('access denied') ||
+    message.includes('row-level security') ||
+    message.includes('rls') ||
+    message.includes('permission') ||
+    message.includes('unauthorized') ||
+    message.includes('forbidden') ||
+    message.includes('403') ||
+    message.includes('401')
+  );
+}
+
+async function collectAllBucketPathsSafe(
+  client: SupabaseClient,
+  bucketName: string,
+  prefix = '',
+): Promise<{ paths: string[]; listWarnings: string[] }> {
+  const paths: string[] = [];
+  const listWarnings: string[] = [];
+
+  try {
+    const entries = await listDirectoryRaw(client, bucketName, prefix);
+    const subFolders: string[] = [];
+
+    for (const entry of entries) {
+      const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.id === null) {
+        subFolders.push(fullPath);
+      } else {
+        paths.push(fullPath);
+      }
+    }
+
+    for (const subFolder of subFolders) {
+      const nested = await collectAllBucketPathsSafe(client, bucketName, subFolder);
+      paths.push(...nested.paths);
+      listWarnings.push(...nested.listWarnings);
+    }
+  } catch (err) {
+    listWarnings.push(err instanceof Error ? err.message : 'Gagal membaca isi folder.');
+  }
+
+  return { paths, listWarnings };
+}
+
+export interface DeleteBucketResult {
+  status: 'deleted_remote' | 'permission_denied';
+  removedFilesCount: number;
+  errorDetail?: string;
+}
+
+export async function emptyAndDeleteBucket(bucketName: string): Promise<DeleteBucketResult> {
   const client = requireClient();
 
-  const { files } = await walkBucketFiles(client, bucketName, '', true);
-  const paths = files.map((f) => f.fullPath);
+  // 1. Ambil seluruh file & subfolder secara rekursif (termasuk .keep) dengan penanganan error aman
+  const { paths } = await collectAllBucketPathsSafe(client, bucketName, '');
+  let removedFilesCount = 0;
+  let lastError: unknown = null;
 
+  // 2. Hapus seluruh file menggunakan .remove(paths) sebelum menghapus bucket
   if (paths.length > 0) {
     for (let i = 0; i < paths.length; i += 100) {
       const chunk = paths.slice(i, i + 100);
-      const { error: removeError } = await client.storage.from(bucketName).remove(chunk);
-      if (removeError) {
-        throw new Error(`Gagal mengosongkan file di bucket: ${removeError.message}`);
+      try {
+        const { error: removeError } = await client.storage.from(bucketName).remove(chunk);
+        if (removeError) {
+          lastError = removeError;
+          if (!isSupabaseRolePermissionError(removeError)) {
+            throw new Error(`Gagal mengosongkan file di bucket: ${removeError.message}`);
+          }
+        } else {
+          removedFilesCount += chunk.length;
+        }
+      } catch (err) {
+        lastError = err;
+        if (!isSupabaseRolePermissionError(err)) {
+          throw err instanceof Error ? err : new Error('Gagal mengosongkan file di bucket.');
+        }
       }
     }
   }
 
-  const { error: emptyError } = await client.storage.emptyBucket(bucketName);
-  if (emptyError && !emptyError.message.toLowerCase().includes('empty')) {
-    throw new Error(`Gagal mengosongkan bucket "${bucketName}": ${emptyError.message}`);
+  // 3. Panggil emptyBucket dengan penanganan aman jika kosong atau dibatasi role
+  try {
+    const { error: emptyError } = await client.storage.emptyBucket(bucketName);
+    if (emptyError && !emptyError.message.toLowerCase().includes('empty')) {
+      lastError = emptyError;
+      if (!isSupabaseRolePermissionError(emptyError)) {
+        // Tetap lanjutkan mencoba deleteBucket agar alur tidak berhenti prematur
+      }
+    }
+  } catch (err) {
+    lastError = err;
   }
 
-  const { error: deleteError } = await client.storage.deleteBucket(bucketName);
-  if (deleteError) {
+  // 4. Panggil deleteBucket(bucketName)
+  try {
+    const { error: deleteError } = await client.storage.deleteBucket(bucketName);
+    if (!deleteError) {
+      restoreLocallyRemovedBucket(bucketName);
+      return {
+        status: 'deleted_remote',
+        removedFilesCount,
+      };
+    }
+
+    if (isSupabaseRolePermissionError(deleteError) || isSupabaseRolePermissionError(lastError)) {
+      return {
+        status: 'permission_denied',
+        removedFilesCount,
+        errorDetail: deleteError.message,
+      };
+    }
+
     throw new Error(`Gagal menghapus bucket "${bucketName}": ${deleteError.message}`);
+  } catch (err) {
+    if (isSupabaseRolePermissionError(err) || isSupabaseRolePermissionError(lastError)) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        status: 'permission_denied',
+        removedFilesCount,
+        errorDetail: detail,
+      };
+    }
+    throw err instanceof Error ? err : new Error(`Gagal menghapus bucket "${bucketName}".`);
   }
 }
 

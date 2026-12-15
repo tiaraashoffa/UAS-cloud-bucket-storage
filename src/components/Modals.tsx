@@ -227,50 +227,99 @@ interface ConfirmDeleteBucketModalProps {
   bucketName: string;
   fileCount: number;
   submitting: boolean;
+  permissionBlockedDetail: string | null;
   onClose: () => void;
   onConfirm: () => Promise<void>;
+  onConfirmLocalRemove: () => void;
 }
 
 export function ConfirmDeleteBucketModal({
   bucketName,
   fileCount,
   submitting,
+  permissionBlockedDetail,
   onClose,
   onConfirm,
+  onConfirmLocalRemove,
 }: ConfirmDeleteBucketModalProps) {
-  return (
-    <ModalShell title="Hapus Bucket" onClose={onClose}>
-      <div className="p-5 space-y-4">
-        <div className="flex items-start gap-3 rounded-lg border border-red-200 bg-red-50/70 p-3.5">
-          <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
-          <div className="text-sm text-red-900 space-y-1">
-            <p className="font-semibold">
-              Anda yakin ingin menghapus bucket <span className="font-mono">{bucketName}</span>?
-            </p>
-            <p className="text-xs text-red-700 leading-relaxed">
-              Seluruh isi bucket ({fileCount} file beserta seluruh folder di dalamnya) akan dikosongkan dan dihapus secara permanen dari Supabase Storage.
-            </p>
-          </div>
-        </div>
+  const safeClose = () => {
+    if (!submitting) onClose();
+  };
 
-        <div className="flex items-center justify-end gap-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            Batal
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            disabled={submitting}
-            className="rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-50 transition-colors cursor-pointer"
-          >
-            {submitting ? 'Menghapus...' : 'Kosongkan & Hapus Bucket'}
-          </button>
-        </div>
+  return (
+    <ModalShell title="Hapus Bucket" onClose={safeClose}>
+      <div className="p-5 space-y-4">
+        {permissionBlockedDetail ? (
+          <>
+            <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50/80 p-3.5">
+              <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="text-sm text-amber-950 space-y-1.5">
+                <p className="font-semibold">
+                  Penghapusan bucket via publishable key dibatasi oleh Supabase
+                </p>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  Server Supabase menolak penghapusan bucket <span className="font-mono font-medium">{bucketName}</span> (<span className="font-mono">{permissionBlockedDetail}</span>). Isi file yang diizinkan sudah dibersihkan.
+                </p>
+                <p className="text-xs text-amber-800 leading-relaxed">
+                  Anda dapat menghapus bucket ini dari tampilan & penyimpanan lokal aplikasi agar alur simulasi dan ringkasan kapasitas sidebar tetap teruji.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={safeClose}
+                disabled={submitting}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                Tutup
+              </button>
+              <button
+                type="button"
+                onClick={onConfirmLocalRemove}
+                disabled={submitting}
+                className="rounded-lg bg-[#065F46] px-4 py-2 text-sm font-medium text-white hover:bg-[#047857] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                Hapus dari Tampilan Lokal
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-start gap-3 rounded-lg border border-red-200 bg-red-50/70 p-3.5">
+              <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" />
+              <div className="text-sm text-red-900 space-y-1">
+                <p className="font-semibold">
+                  Anda yakin ingin menghapus bucket <span className="font-mono">{bucketName}</span>?
+                </p>
+                <p className="text-xs text-red-700 leading-relaxed">
+                  Seluruh isi bucket ({fileCount} file beserta seluruh folder dan file internal di dalamnya) akan dikosongkan dan dihapus dari Supabase Storage.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={safeClose}
+                disabled={submitting}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={onConfirm}
+                disabled={submitting}
+                className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                {submitting && <Loader2 className="h-4 w-4 animate-spin shrink-0" />}
+                <span>{submitting ? 'Mengosongkan & Menghapus...' : 'Kosongkan & Hapus Bucket'}</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </ModalShell>
   );
@@ -426,16 +475,20 @@ export function SupabaseQuickSetupBar({ initialKey, onSave }: SupabaseQuickSetup
 /* 6. Supabase Config Modal (accessible anytime) */
 interface SupabaseConfigModalProps {
   currentConfig: SupabaseConfigState;
+  locallyRemovedCount: number;
   onClose: () => void;
   onSave: (url: string, anonKey: string) => void;
   onReset: () => void;
+  onRestoreLocalBuckets: () => void;
 }
 
 export function SupabaseConfigModal({
   currentConfig,
+  locallyRemovedCount,
   onClose,
   onSave,
   onReset,
+  onRestoreLocalBuckets,
 }: SupabaseConfigModalProps) {
   const [url, setUrl] = useState(currentConfig.url);
   const [anonKey, setAnonKey] = useState(currentConfig.anonKey || DEFAULT_SUPABASE_ANON_KEY);
@@ -458,15 +511,29 @@ export function SupabaseConfigModal({
   return (
     <ModalShell title="Konfigurasi Koneksi Supabase" onClose={onClose} maxWidthClass="max-w-lg">
       <form onSubmit={handleSubmit} className="p-5 space-y-4">
-        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-          Sumber aktif saat ini:{' '}
-          <span className="font-semibold text-slate-900">
-            {currentConfig.source === 'env'
-              ? 'Environment Variable (.env)'
-              : currentConfig.source === 'localStorage'
-                ? 'Penyimpanan Browser (localStorage)'
-                : 'Belum dikonfigurasi'}
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Sumber aktif saat ini:{' '}
+            <span className="font-semibold text-slate-900">
+              {currentConfig.source === 'env'
+                ? 'Environment Variable (.env)'
+                : currentConfig.source === 'localStorage'
+                  ? 'Penyimpanan Browser (localStorage)'
+                  : 'Belum dikonfigurasi'}
+            </span>
           </span>
+          {locallyRemovedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onRestoreLocalBuckets();
+                onClose();
+              }}
+              className="font-medium text-[#0D9488] hover:underline cursor-pointer"
+            >
+              Pulihkan {locallyRemovedCount} bucket lokal
+            </button>
+          )}
         </div>
 
         <div>
